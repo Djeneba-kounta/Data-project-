@@ -1,0 +1,384 @@
+---
+title: "DATA 205 - Answering the 12 Research Questions"
+author: "Djeneba Kounta"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(scales)        # dollar, comma and percent labels
+library(nnet)          # multinomial logistic regression
+library(randomForest)  # random forest
+library(plotly)        # interactive graphs (hover)
+
+salaries  <- read_csv("salaries_clean.csv")
+rent      <- read_csv("rent_clean.csv")
+self_suff <- read_csv("self_sufficiency.csv")
+
+# sources for the captions
+src_sal  <- "Source: Montgomery County Employee Salaries 2023 (dataMontgomery)"
+src_rent <- "Rental Facility Occupancy Survey 2022 (dataMontgomery)"
+src_sss  <- "Self-Sufficiency Standard for Maryland 2023"
+
+# caption for plotly graphs (ggplotly drops labs(caption))
+add_caption <- function(plot, text) {
+  plot %>% layout(
+    margin = list(b = 100),
+    annotations = list(text = text, x = 0, y = -0.25,
+                       xref = "paper", yref = "paper",    # AI GENERTED CODE FOR PLOTLY
+                       showarrow = FALSE, xanchor = "left",
+                       font = list(size = 11)))
+}
+```
+
+## Setup: a few columns we use many times
+
+```{r}
+# total pay = base + overtime + longevity
+salaries <- salaries %>%
+  mutate(total_pay = base_salary + overtime_pay + longevity_pay)
+
+# average rent in the county (all bedroom types)
+avg_rent <- mean(rent$rent)
+avg_rent
+
+# salary needed so that rent is 30% of salary
+rent_salary <- avg_rent * 12 / 0.30
+rent_salary
+
+# self-sufficiency standard for one adult
+sss_single <- 47294
+```
+
+# Salary
+
+##  How does base salary differ across departments?
+
+```{r}
+dept_spread <- salaries %>%
+  group_by(department_name) %>%
+  summarise(median_salary = median(base_salary),
+            spread = IQR(base_salary),
+            employees = n()) %>%
+  filter(employees >= 20) %>%          
+  arrange(desc(spread))
+
+dept_spread
+
+largest  <- head(dept_spread$department_name, 5)
+smallest <- tail(dept_spread$department_name, 5)
+
+q1_data <- salaries %>%
+  filter(department_name %in% c(largest, smallest)) %>%
+  mutate(spread_group = ifelse(department_name %in% largest,
+                               "5 largest spread", "5 smallest spread"))
+
+ggplot(q1_data, aes(x = reorder(department_name, base_salary, FUN = median),
+                    y = base_salary, fill = spread_group)) +
+  geom_boxplot() +
+  coord_flip() +
+  scale_y_continuous(labels = dollar) +
+  labs(title = "Base salary: 5 departments with the largest and smallest spread",
+       x = "Department", y = "Base salary", fill = "",
+       caption = paste0( src_sal))
+```
+
+##  Is there a gender pay gap within the same department?
+
+```{r}
+gender_data <- salaries %>%
+  filter(gender != "Unknown")
+
+gender_data %>%
+  group_by(gender) %>%
+  summarise(median_salary = dollar(median(base_salary)),
+            mean_salary = dollar(mean(base_salary)))
+
+ggplot(gender_data, aes(x = gender, y = base_salary, fill = gender)) +
+  geom_boxplot() +
+  scale_y_continuous(labels = dollar) +
+  labs(title = "Base salary by gender", x = "Gender", y = "Base salary",
+       caption = paste0( src_sal))
+
+# regression: compare men and women in the same department
+model_gender <- lm(base_salary ~ gender + department_name, data = gender_data)
+summary(model_gender)
+```
+
+##  Which departments rely most on overtime?
+
+```{r}
+overtime_dept <- salaries %>%
+  group_by(department_name) %>%
+  summarise(overtime_share = sum(overtime_pay) / sum(total_pay)) %>%
+  arrange(desc(overtime_share))
+
+overtime_dept
+
+ggplot(head(overtime_dept, 10),
+       aes(x = reorder(department_name, overtime_share), y = overtime_share,
+           fill = department_name)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = percent(overtime_share, accuracy = 0.1)), hjust = -0.1) +
+  coord_flip() +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Top 10 departments: overtime share of total pay",
+       x = "Department", y = "Overtime (% of total pay)",
+       caption = paste0( src_sal))
+```
+
+# Self-sufficiency (part 1)
+
+##  How much money is missing, and what would it cost the county?
+
+First, where the money goes for each family type (monthly costs).
+
+```{r}
+sss_all <- crossing(salaries, select(self_suff, family_type, annual_wage)) %>%
+  mutate(below = base_salary < annual_wage)
+costs <- self_suff %>%
+  select(family_type, housing, child_care, food, transportation, health_care, taxes) %>%
+  pivot_longer(-family_type, names_to = "cost", values_to = "amount")
+
+p_costs <- ggplot(costs, aes(x = family_type, y = amount, fill = cost,
+                             text = paste0(family_type, "<br>", cost, ": ", dollar(amount)))) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = dollar) +
+  labs(title = "Monthly cost to be self-sufficient in Montgomery County",
+       x = "Family type", y = "Monthly cost", fill = "Cost")
+
+ggplotly(p_costs, tooltip = "text") %>%
+  add_caption(paste0( src_sss))
+```
+
+Then, how much each department would need to spend (single adult).
+
+```{r}
+dept_gap <- sss_all %>%
+  filter(family_type == "1 adult") %>%
+  mutate(gap = annual_wage - base_salary) %>%
+  filter(gap > 0) %>%
+  group_by(department_name) %>%
+  summarise(employees_below = n(),
+            total_cost = sum(gap))
+
+p_dept <- ggplot(dept_gap, aes(x = reorder(department_name, total_cost),
+                               y = total_cost,
+                               fill = department_name,
+                               text = paste0(department_name,
+                                             "<br>Total cost: ", 
+                                             dollar(round(total_cost)),
+                                             "<br>Employees below: ",
+                                             comma(employees_below)))) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  scale_y_continuous(labels = dollar) +
+  labs(title = "Yearly cost to close the gap by department (1 adult)",
+       x = NULL, y = "Total cost")
+
+ggplotly(p_dept, tooltip = "text") %>%
+  add_caption(paste0(
+                     src_sss, "; ", sub("Source: ", "", src_sal)))
+```
+
+# Rent
+
+##  What percent of employees can afford the average rent at 30% of salary?
+
+```{r}
+salaries <- salaries %>%
+  mutate(rent_share = avg_rent * 12 / base_salary,
+         can_afford = ifelse(rent_share <= 0.30, "Yes", "No"))
+
+afford_table <- salaries %>%
+  count(can_afford) %>%
+  mutate(percent = n / sum(n))
+
+afford_table
+
+ggplot(afford_table, aes(x = can_afford, y = n, fill = can_afford)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = paste0(comma(n), " (", percent(percent, accuracy = 0.1), ")")),
+            vjust = -0.3) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Can employees afford the average rent?",
+       x = "Can afford", y = "Number of employees",
+       caption = paste0(
+                        src_sal, "; ", src_rent))
+```
+
+##  How many employees are rent-burdened, and in which departments?
+
+```{r}
+salaries <- salaries %>%
+  mutate(burden = case_when(rent_share > 0.50 ~ "Severely burdened",
+                            rent_share > 0.30 ~ "Burdened",
+                            TRUE ~ "Not burdened"),
+         burden = factor(burden, levels = c("Severely burdened", "Burdened", "Not burdened")))
+
+salaries %>%
+  count(burden) %>%
+  mutate(percent = percent(n / sum(n), accuracy = 0.1))
+
+# 10 largest departments so the graph is easy to read
+top_depts <- salaries %>%
+  count(department_name) %>%
+  slice_max(n, n = 10)
+
+q7_data <- salaries %>%
+  filter(department_name %in% top_depts$department_name)
+
+ggplot(q7_data, aes(x = reorder(department_name, burden == "Severely burdened", FUN = mean),
+                    fill = burden)) +
+  geom_bar(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("Severely burdened" = "firebrick",
+                               "Burdened" = "orange",
+                               "Not burdened" = "seagreen")) +
+  labs(title = "Rent burden in the 10 largest departments",
+       x = "Department", y = "Share of employees", fill = "",
+       caption = paste0(
+                        src_sal, "; ", src_rent))
+```
+
+# Self-sufficiency (part 2)
+
+##  Percent below the standard for each department
+
+```{r}
+
+
+
+# by department (single adult)
+below_dept <- sss_all %>%
+  filter(family_type == "1 adult") %>%
+  group_by(department_name) %>%
+  summarise(percent_below = mean(below)) %>%
+  arrange(desc(percent_below))
+
+below_dept
+
+ggplot(head(below_dept, 10),
+       aes(x = reorder(department_name, percent_below), y = percent_below,
+           fill = department_name)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = percent(percent_below, accuracy = 1)), hjust = -0.1) +
+  coord_flip() +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Top 10 departments below the single-adult standard",
+       x = "Department", y = "Percent below",
+       caption = paste0( src_sal, "; ", src_sss))
+```
+
+##  Do employees with longevity pay earn enough to be self-sufficient?
+
+```{r}
+salaries <- salaries %>%
+  mutate(longevity_group = ifelse(longevity_pay > 0, "Has longevity pay", "No longevity pay"),
+         self_sufficient = ifelse(base_salary >= sss_single, 1, 0))
+
+q9_table <- salaries %>%
+  group_by(longevity_group) %>%
+  summarise(percent_self_sufficient = mean(self_sufficient))
+
+q9_table
+
+ggplot(q9_table, aes(x = longevity_group, y = percent_self_sufficient, fill = longevity_group)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = percent(percent_self_sufficient, accuracy = 0.1)), vjust = -0.3) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Percent of employees who are self-sufficient (single adult)",
+       x = "", y = "Percent self-sufficient",
+       caption = paste0(
+                        src_sal, "; ", src_sss))
+
+model_longevity <- glm(self_sufficient ~ longevity_pay, data = salaries, family = binomial)
+summary(model_longevity)
+```
+
+# Predictive
+
+## Make the affordability group
+
+```{r}
+# Struggling  = below the self-sufficiency standard
+# Getting by  = above the standard, but can't afford the average rent
+# Comfortable = can afford the average rent
+salaries <- salaries %>%
+  mutate(afford_group = case_when(base_salary < sss_single ~ "Struggling",
+                                  base_salary < rent_salary ~ "Getting by",
+                                  TRUE ~ "Comfortable"))
+
+# random forest can't use more than 53 categories,
+# so keep the 30 largest departments and put the rest in "Other"
+model_data <- salaries %>%
+  mutate(department_name = fct_lump_n(department_name, 30),
+         gender = factor(gender),
+         afford_group = factor(afford_group)) %>%
+  select(afford_group, department_name, gender, longevity_pay, overtime_pay)
+
+table(model_data$afford_group)
+```
+
+##  Can department, gender, longevity and overtime predict the affordability group?
+
+```{r}
+set.seed(205)
+rows  <- sample(nrow(model_data), 0.8 * nrow(model_data))
+train <- model_data[rows, ]
+test  <- model_data[-rows, ]
+
+# baseline: multinomial logistic regression
+multi_model <- multinom(afford_group ~ department_name + gender + longevity_pay + overtime_pay,
+                        data = train)
+multi_pred <- predict(multi_model, test)
+mean(multi_pred == test$afford_group)   # accuracy
+
+# main model: random forest
+rf_model <- randomForest(afford_group ~ department_name + gender + longevity_pay + overtime_pay,
+                         data = train, ntree = 200)
+rf_pred <- predict(rf_model, test)
+mean(rf_pred == test$afford_group)      # accuracy
+
+table(Predicted = rf_pred, Actual = test$afford_group)
+varImpPlot(rf_model, main = "What matters most for the prediction")
+mtext(src_sal, side = 1, line = 4, adj = 0, cex = 0.7)
+```
+
+##  Does overtime move employees from "Struggling" to "Getting by"?
+
+```{r}
+salaries <- salaries %>%
+  mutate(total_group = case_when(total_pay < sss_single ~ "Struggling",
+                                 total_pay < rent_salary ~ "Getting by",
+                                 TRUE ~ "Comfortable"))
+
+# base pay group vs total pay group
+table(Base = salaries$afford_group, Total = salaries$total_group)
+
+# only people who are struggling on base pay
+struggling <- salaries %>%
+  filter(afford_group == "Struggling") %>%
+  mutate(moved_up = ifelse(total_group != "Struggling", "Moved up with overtime", "Still struggling"))
+
+q12_table <- struggling %>%
+  count(moved_up) %>%
+  mutate(percent = n / sum(n))
+
+q12_table
+
+ggplot(q12_table, aes(x = moved_up, y = n, fill = moved_up)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = paste0(comma(n), " (", percent(percent, accuracy = 0.1), ")")),
+            vjust = -0.3) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Employees struggling on base pay: does overtime help?",
+       x = "", y = "Number of employees",
+       caption = paste0( src_sss))
+
+model_overtime <- glm(moved_up == "Moved up with overtime" ~ overtime_pay,
+                      data = struggling, family = binomial)
+summary(model_overtime)
+```
